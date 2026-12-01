@@ -1,0 +1,17 @@
+{
+  "gildan 64000": {
+    "source": "SanMar spec sheet page for Gildan Softstyle 64000",
+    "note": "Fallback table. Body length is 'at back' from high point shoulder; sleeve is measured from center back.",
+    "sizes": [
+      {"size": "XS",  "chest_flat_in": 16, "body_length_in": 27, "sleeve_in": 15.5},
+      {"size": "S",   "chest_flat_in": 18, "body_length_in": 28, "sleeve_in": 16.75},
+      {"size": "M",   "chest_flat_in": 20, "body_length_in": 29, "sleeve_in": 17.875},
+      {"size": "L",   "chest_flat_in": 22, "body_length_in": 30, "sleeve_in": 19.125},
+      {"size": "XL",  "chest_flat_in": 24, "body_length_in": 31, "sleeve_in": 20.375},
+      {"size": "2XL", "chest_flat_in": 26, "body_length_in": 32, "sleeve_in": 21.625},
+      {"size": "3XL", "chest_flat_in": 28, "body_length_in": 33, "sleeve_in": 22.75},
+      {"size": "4XL", "chest_flat_in": 30, "body_length_in": 34, "sleeve_in": 23.875},
+      {"size": "5XL", "chest_flat_in": 32, "body_length_in": 35, "sleeve_in": 25.125}
+    ]
+  }
+}
