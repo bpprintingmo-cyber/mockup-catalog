@@ -79,3 +79,17 @@ If none of these work, `sizes` comes back empty. It never guesses.
 - Results are cached in memory (15 min to a day) to stay inside SanMar's request guidance and S&S's rate limit.
 - Images are only fetched from `ssactivewear.com`, `sanmar.com` and `apparelvideos.com`, and redirects to
   other hosts are refused.
+
+## Customer portal
+
+The same server also hosts a customer portal at `/portal` (see `portal.py`). Customers sign in with an emailed
+one-time link, see their quotes, orders and approval sheets, approve art or request changes, change quantities,
+and pay by card through Stripe Checkout. BP Shop sends orders with `portal_publish` and pulls customer actions back
+with `portal_updates`.
+
+| Setting | What it is |
+|---|---|
+| `DATABASE_URL` | Render Postgres Internal Database URL |
+| `STRIPE_SECRET_KEY` | `sk_test_…` while testing, `sk_live_…` for real payments |
+| `GMAIL_ADDRESS` / `GMAIL_APP_PASSWORD` | the Gmail account and app password that send sign-in links |
+| `PORTAL_URL` | optional, e.g. `https://portal.bpprintingmo.com`; otherwise the request's host is used |
