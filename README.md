@@ -1,8 +1,8 @@
 # Mockup Catalog connector
 
-A small server that gives Claude, and the Mockup Studio page, three things from S&S Activewear and SanMar:
+A small server that gives Claude, and the Mockup Studio page, four things from S&S Activewear and SanMar:
 search for a blank style, the flat front/back photo in any color, and the size chart (flat chest width,
-body length, sleeve length in inches).
+body length, sleeve length in inches), and your wholesale price per size for quoting.
 
 Your supplier credentials stay in this server's environment. They are never sent to Claude or to the page.
 
@@ -58,6 +58,7 @@ catalog using your supplier accounts. To rotate it, change `CONNECTOR_SECRET`, r
 | `get_colors` | colors (with hex for S&S) and sizes of a style |
 | `get_photo` | the flat front/back photo for a color, returned as an image |
 | `get_size_chart` | inches per size, plus `source` saying where the numbers came from |
+| `get_pricing` | your blank cost per size for one color (S&S: customer / sale / piece price; SanMar: your price / sale / piece price from the product info service) |
 
 ## Where the size chart comes from
 
