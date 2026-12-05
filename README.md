@@ -58,6 +58,7 @@ catalog using your supplier accounts. To rotate it, change `CONNECTOR_SECRET`, r
 | `get_colors` | colors (with hex for S&S) and sizes of a style |
 | `get_photo` | the flat front/back photo for a color, returned as an image |
 | `get_size_chart` | inches per size, plus `source` saying where the numbers came from |
+| `get_inventory` | units in stock per size for each color (S&S: products endpoint; SanMar: PromoStandards inventory, falling back to SanMar's own inventory service) |
 | `get_pricing` | your blank cost per size for one color (S&S: customer / sale / piece price; SanMar: your price / sale / piece price from the product info service) |
 
 ## Where the size chart comes from

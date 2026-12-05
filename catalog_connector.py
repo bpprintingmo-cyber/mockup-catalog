@@ -31,7 +31,7 @@ import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 UA = "MockupCatalog/" + VERSION
 
@@ -57,6 +57,10 @@ def load_config():
         "sm_customer": _env("SANMAR_CUSTOMER_NUMBER"),
         "sm_user": _env("SANMAR_USERNAME"),
         "sm_pass": _env("SANMAR_PASSWORD"),
+        "sm_inv_ps": _env("SANMAR_INVENTORY_ENDPOINT",
+                          "https://%s:8080/promostandards/InventoryServiceBindingV2final" % sm_host),
+        "sm_inv_ws": _env("SANMAR_INVENTORY_WS_ENDPOINT",
+                          "https://%s:8080/SanMarWebService/SanMarWebServicePort" % sm_host),
         "sm_endpoint": _env("SANMAR_ENDPOINT",
                             "https://%s:8080/SanMarWebService/SanMarProductInfoServicePort" % sm_host),
         # Only for tests / private mirrors. Comma separated host names that image fetches may use.
@@ -738,6 +742,163 @@ def sm_pricing(style, color):
     return name, out, "your price (lowest of your SanMar price, an active sale price, or the piece price)", notes
 
 
+# --------------------------------------------------------------------------- inventory
+def _qty(v):
+    try:
+        return max(0, int(float(v)))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _inv_out(by_color, wanted, source):
+    colors = []
+    for name, sizes in by_color.items():
+        lst = sorted(sizes.values(), key=lambda x: _size_key(x["size"]))
+        colors.append({"color": name, "total": sum(x["qty"] for x in lst), "sizes": lst})
+    if wanted:
+        name = pick_color([c["color"] for c in colors], wanted)
+        if not name:
+            raise NotFound("No color '%s' for this style." % wanted)
+        colors = [c for c in colors if c["color"] == name]
+    return {"source": source, "as_of": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "colors": colors}
+
+
+def ss_inventory(style_id, color):
+    def go():
+        try:
+            return ss_get("/products/", {"styleid": style_id, "fields": "colorName,sizeName,qty,warehouses"})
+        except UpstreamStatus as e:
+            if e.status != 400:
+                raise
+            return ss_get("/products/", {"styleid": style_id})
+    rows = cached(("ss-inv", str(style_id)), 300, go)
+    if not rows:
+        raise NotFound("S&S has no style with id %s." % style_id)
+    by = {}
+    for r in rows:
+        c, z = r.get("colorName"), r.get("sizeName")
+        if not c or not z:
+            continue
+        wh = [{"code": w.get("warehouseAbbr") or w.get("warehouseName") or "", "qty": _qty(w.get("qty"))}
+              for w in (r.get("warehouses") or []) if isinstance(w, dict)]
+        q = _qty(r.get("qty")) if r.get("qty") is not None else sum(w["qty"] for w in wh)
+        by.setdefault(c, {})[z] = {"size": z, "qty": q, "warehouses": [w for w in wh if w["qty"]]}
+    return _inv_out(by, color, "S&S Activewear")
+
+
+def _sm_post(url, envelope, action='""'):
+    status, _, body = http(url, method="POST", data=envelope.encode("utf-8"),
+                           headers={"Content-Type": "text/xml; charset=utf-8", "SOAPAction": action, "User-Agent": UA},
+                           timeout=40, max_bytes=20_000_000)
+    if status not in (200, 500):
+        raise ToolError("SanMar inventory returned HTTP %d." % status)
+    try:
+        return ET.fromstring(body)
+    except ET.ParseError:
+        raise ToolError("SanMar inventory returned something that is not XML.")
+
+
+def _sm_inv_promostandards(style):
+    env = ('<?xml version="1.0" encoding="UTF-8"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" '
+           'xmlns:ns="http://www.promostandards.org/WSDL/Inventory/2.0.0/" '
+           'xmlns:shar="http://www.promostandards.org/WSDL/Inventory/2.0.0/SharedObjects/"><soapenv:Header/><soapenv:Body>'
+           '<ns:GetInventoryLevelsRequest><shar:wsVersion>2.0.0</shar:wsVersion><shar:id>%s</shar:id>'
+           '<shar:password>%s</shar:password><shar:productId>%s</shar:productId></ns:GetInventoryLevelsRequest>'
+           '</soapenv:Body></soapenv:Envelope>') % (xml_escape(CFG["sm_user"]), xml_escape(CFG["sm_pass"]), xml_escape(style))
+    root = _sm_post(CFG["sm_inv_ps"], env, '"getInventoryLevels"')
+    for el in root.iter():
+        if _ln(el.tag) == "faultstring" and (el.text or "").strip():
+            raise ToolError("SanMar: %s" % el.text.strip()[:200])
+    by = {}
+    for part in root.iter():
+        if _ln(part.tag) != "PartInventory":
+            continue
+        f = {}
+        for ch in part:
+            f[_ln(ch.tag)] = ch
+        color = (f.get("partColor").text if f.get("partColor") is not None else "") or ""
+        size = (f.get("labelSize").text if f.get("labelSize") is not None else "") or ""
+        q = 0
+        qa = f.get("quantityAvailable")
+        if qa is not None:
+            for v in qa.iter():
+                if _ln(v.tag) == "value" and v.text:
+                    q = _qty(v.text)
+        wh = []
+        la = f.get("InventoryLocationArray")
+        if la is not None:
+            for loc in la:
+                name, lid, lq = "", "", 0
+                for v in loc.iter():
+                    t = _ln(v.tag)
+                    if t == "inventoryLocationName" and v.text:
+                        name = v.text.strip()
+                    elif t == "inventoryLocationId" and v.text:
+                        lid = v.text.strip()
+                    elif t == "value" and v.text:
+                        lq = _qty(v.text)
+                code = name or lid
+                if lq:
+                    wh.append({"code": code, "qty": lq})
+        if color.strip() and size.strip():
+            by.setdefault(color.strip(), {})[size.strip()] = {"size": size.strip(), "qty": q, "warehouses": wh}
+    return by
+
+
+def _sm_inv_classic(style, colors_sizes):
+    by = {}
+    for color, size in colors_sizes:
+        env = ('<?xml version="1.0" encoding="UTF-8"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" '
+               'xmlns:impl="http://impl.webservice.integration.sanmar.com/"><soapenv:Header/><soapenv:Body>'
+               '<impl:getInventoryQtyForStyleColorSize><arg0>%s</arg0><arg1>%s</arg1><arg2>%s</arg2><arg3>%s</arg3>'
+               '<arg4>%s</arg4><arg5>%s</arg5></impl:getInventoryQtyForStyleColorSize></soapenv:Body></soapenv:Envelope>') % (
+            xml_escape(CFG["sm_customer"]), xml_escape(CFG["sm_user"]), xml_escape(CFG["sm_pass"]),
+            xml_escape(style), xml_escape(color), xml_escape(size))
+        root = _sm_post(CFG["sm_inv_ws"], env)
+        nums = [_qty(el.text) for el in root.iter() if _ln(el.tag) in ("int", "qty", "quantity", "listResponse") and el.text and el.text.strip().lstrip("-").isdigit()]
+        by.setdefault(color, {})[size] = {"size": size, "qty": sum(nums), "warehouses": []}
+    return by
+
+
+def sm_inventory(style, color):
+    style = style.strip().upper()
+
+    def go():
+        errs = []
+        try:
+            by = _sm_inv_promostandards(style)
+            if by:
+                return by, "SanMar (PromoStandards)"
+        except ToolError as e:
+            errs.append(str(e))
+        rows = sm_rows(style)
+        pairs = []
+        for r in rows:
+            b = r.get("productBasicInfo", {})
+            c, z = b.get("catalogColor") or b.get("color"), b.get("size")
+            if c and z and (c, z) not in pairs:
+                pairs.append((c, z))
+        if color:
+            names = sorted({p[0] for p in pairs})
+            pick = pick_color(names, color)
+            pairs = [p for p in pairs if p[0] == pick][:12]
+        else:
+            pairs = pairs[:40]
+        try:
+            return _sm_inv_classic(style, pairs), "SanMar"
+        except ToolError as e:
+            errs.append(str(e))
+        raise ToolError("SanMar inventory is not available: " + " / ".join(errs))
+    by, src = cached(("sm-inv", style, (color or "").lower()), 300, go)
+    return _inv_out(by, color, src)
+
+
+def tool_inventory(args):
+    sup, sid = _supplier(args), _need(args, "style_id")
+    color = (args.get("color") or "").strip()
+    return ss_inventory(sid, color) if sup == "ssactivewear" else sm_inventory(sid, color)
+
+
 def tool_pricing(args):
     sup, sid, color = _supplier(args), _need(args, "style_id"), _need(args, "color")
     notes = []
@@ -876,6 +1037,12 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {
          "supplier": SUPPLIER_PROP, "style_id": {"type": "string"}, "color": {"type": "string"}},
          "required": ["supplier", "style_id", "color"]}, "fn": tool_pricing},
+    {"name": "get_inventory",
+     "description": "Units in stock at the supplier for each size, per color, with a warehouse breakdown when the "
+                    "supplier gives one. Leave out color to get every color of the style (one supplier call).",
+     "inputSchema": {"type": "object", "properties": {
+         "supplier": SUPPLIER_PROP, "style_id": {"type": "string"}, "color": {"type": "string"}},
+         "required": ["supplier", "style_id"]}, "fn": tool_inventory},
 ]
 for _t in TOOLS:
     _t["annotations"] = {"readOnlyHint": True, "openWorldHint": True}
