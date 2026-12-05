@@ -31,7 +31,13 @@ import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "0.3.0"
+try:
+    import portal
+except Exception:  # noqa: BLE001 - the catalog keeps working without the portal
+    traceback.print_exc()
+    portal = None
+
+VERSION = "0.4.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 UA = "MockupCatalog/" + VERSION
 
@@ -899,6 +905,41 @@ def tool_inventory(args):
     return ss_inventory(sid, color) if sup == "ssactivewear" else sm_inventory(sid, color)
 
 
+# --------------------------------------------------------------------------- customer portal tools
+_REQ_BASE = {"url": ""}
+
+
+def _portal():
+    if portal is None:
+        raise ToolError("The customer portal module did not load. Check the connector log.")
+    return portal
+
+
+def _portal_call(fn):
+    try:
+        return fn()
+    except ToolError:
+        raise
+    except Exception as e:  # noqa: BLE001
+        if portal is not None and isinstance(e, portal.PortalError):
+            raise ToolError(str(e))
+        raise
+
+
+def tool_portal_status(args):
+    return _portal_call(lambda: _portal().tool_status())
+
+
+def tool_portal_publish(args):
+    p = _portal()
+    base = p.PORTAL_URL or _REQ_BASE["url"]
+    return _portal_call(lambda: p.tool_publish(args, base))
+
+
+def tool_portal_updates(args):
+    return _portal_call(lambda: _portal().tool_updates(args))
+
+
 def tool_pricing(args):
     sup, sid, color = _supplier(args), _need(args, "style_id"), _need(args, "color")
     notes = []
@@ -1043,9 +1084,23 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {
          "supplier": SUPPLIER_PROP, "style_id": {"type": "string"}, "color": {"type": "string"}},
          "required": ["supplier", "style_id"]}, "fn": tool_inventory},
+    {"name": "portal_status", "description": "Whether the customer portal's database, Stripe and email are set up.",
+     "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}, "fn": tool_portal_status},
+    {"name": "portal_publish",
+     "description": "Send or update one order in the customer portal, with its approval sheets (JPEG/PNG, base64). "
+                    "With notify=true the customer gets an email with a link.",
+     "inputSchema": {"type": "object", "properties": {
+         "order": {"type": "object"},
+         "sheets": {"type": "array", "items": {"type": "object", "properties": {
+             "mime": {"type": "string"}, "b64": {"type": "string"}}}},
+         "notify": {"type": "boolean"}, "message": {"type": "string"}}, "required": ["order"]},
+     "fn": tool_portal_publish, "write": True},
+    {"name": "portal_updates",
+     "description": "Approvals, change requests, quantity changes and payments from the customer portal after event id `after`.",
+     "inputSchema": {"type": "object", "properties": {"after": {"type": "integer"}}}, "fn": tool_portal_updates, "write": True},
 ]
 for _t in TOOLS:
-    _t["annotations"] = {"readOnlyHint": True, "openWorldHint": True}
+    _t["annotations"] = {"readOnlyHint": not _t.pop("write", False), "openWorldHint": True}
 TOOL_INDEX = {t["name"]: t for t in TOOLS}
 PUBLIC_TOOLS = [{k: v for k, v in t.items() if k != "fn"} for t in TOOLS]
 
@@ -1136,7 +1191,14 @@ class Handler(BaseHTTPRequestHandler):
         return (len(parts) == 2 and parts[0] == "mcp"
                 and hmac.compare_digest(urllib.parse.unquote(parts[1]).encode(), CFG["secret"].encode()))
 
+    def do_HEAD(self):
+        if portal is not None and portal.handle(self):
+            return
+        self._send(404)
+
     def do_GET(self):
+        if portal is not None and portal.handle(self):
+            return
         if self.path == "/health":
             return self._send(200, b'{"ok":true}')
         if self._authorized():
@@ -1147,13 +1209,16 @@ class Handler(BaseHTTPRequestHandler):
         self._send(405 if self._authorized() else 404, b"", {"Allow": "POST"})
 
     def do_POST(self):
+        if portal is not None and portal.handle(self):
+            return
         if not self._authorized():
             return self._send(404)
+        _REQ_BASE["url"] = portal.base_url(self) if portal is not None else ""
         try:
             n = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             n = 0
-        if n <= 0 or n > 1_000_000:
+        if n <= 0 or n > 16_000_000:
             return self._send(400, b'{"error":"bad length"}')
         raw = self.rfile.read(n)
         try:
