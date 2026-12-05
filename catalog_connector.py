@@ -31,7 +31,7 @@ import xml.etree.ElementTree as ET
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 UA = "MockupCatalog/" + VERSION
 
@@ -653,6 +653,104 @@ def sm_chart(style):
     return chart
 
 
+# --------------------------------------------------------------------------- pricing
+SIZE_ORDER = ["XXS", "XS", "S", "M", "L", "XL", "2XL", "3XL", "4XL", "5XL", "6XL"]
+
+
+def _price(v):
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return round(f, 2) if f > 0 else None
+
+
+def _size_key(s):
+    t = str(s or "").upper().replace(" ", "")
+    t = {"XXL": "2XL", "XXXL": "3XL", "XXXXL": "4XL", "XXXXXL": "5XL"}.get(t, t)
+    return SIZE_ORDER.index(t) if t in SIZE_ORDER else 99
+
+
+def _sale_active(end):
+    end = str(end or "")[:10]
+    return not end or end >= time.strftime("%Y-%m-%d")
+
+
+def ss_pricing(style_id, color):
+    def go():
+        fields = ("colorName,sizeName,sizeOrder,piecePrice,dozenPrice,casePrice,customerPrice,"
+                  "salePrice,saleExpiration")
+        try:
+            return ss_get("/products/", {"styleid": style_id, "fields": fields})
+        except UpstreamStatus as e:
+            if e.status != 400:
+                raise
+            return ss_get("/products/", {"styleid": style_id})
+    rows = cached(("ss-pricing", str(style_id)), 1800, go)
+    if not rows:
+        raise NotFound("S&S has no style with id %s." % style_id)
+    name = pick_color(sorted({r.get("colorName") or "" for r in rows}), color)
+    if not name:
+        raise NotFound("S&S has no color '%s' for this style." % color)
+    sizes = {}
+    for r in rows:
+        if r.get("colorName") != name or not r.get("sizeName"):
+            continue
+        piece, cust = _price(r.get("piecePrice")), _price(r.get("customerPrice"))
+        sale = _price(r.get("salePrice")) if _sale_active(r.get("saleExpiration")) else None
+        cands = [x for x in (cust, sale, piece) if x]
+        sizes[r["sizeName"]] = {"size": r["sizeName"], "price": min(cands) if cands else None, "piece": piece,
+                                "dozen": _price(r.get("dozenPrice")), "case": _price(r.get("casePrice")),
+                                "customer": cust, "sale": sale, "_o": str(r.get("sizeOrder") or "")}
+    out = sorted(sizes.values(), key=lambda x: (x["_o"] or "zz", _size_key(x["size"])))
+    for x in out:
+        x.pop("_o", None)
+    return name, out, "your price (lowest of your customer price, an active sale price, or the piece price)"
+
+
+def sm_pricing(style, color):
+    rows = sm_rows(style)
+    names = []
+    for r in rows:
+        b = r.get("productBasicInfo", {})
+        for n in (b.get("color"), b.get("catalogColor")):
+            if n and n not in names:
+                names.append(n)
+    name = pick_color(names, color)
+    if not name:
+        raise NotFound("SanMar has no color '%s' for this style." % color)
+    sizes, seen_fields = {}, set()
+    for r in rows:
+        b, pr = r.get("productBasicInfo", {}), r.get("productPriceInfo", {})
+        if name not in (b.get("color"), b.get("catalogColor")) or not b.get("size"):
+            continue
+        seen_fields.update(pr.keys())
+        piece, mine = _price(pr.get("piecePrice")), _price(pr.get("myPrice"))
+        sale = _price(pr.get("salePrice") or pr.get("pieceSalePrice")) if _sale_active(pr.get("saleEndDate")) else None
+        cands = [x for x in (mine, sale, piece) if x]
+        sizes[b["size"]] = {"size": b["size"], "price": min(cands) if cands else None, "piece": piece,
+                            "dozen": _price(pr.get("dozenPrice")), "case": _price(pr.get("casePrice")),
+                            "customer": mine, "sale": sale}
+    out = sorted(sizes.values(), key=lambda x: _size_key(x["size"]))
+    notes = []
+    if out and not seen_fields:
+        notes.append("SanMar sent no price fields for this style.")
+    return name, out, "your price (lowest of your SanMar price, an active sale price, or the piece price)", notes
+
+
+def tool_pricing(args):
+    sup, sid, color = _supplier(args), _need(args, "style_id"), _need(args, "color")
+    notes = []
+    if sup == "ssactivewear":
+        name, sizes, basis = ss_pricing(sid, color)
+    else:
+        name, sizes, basis, notes = sm_pricing(sid, color)
+    if not any(s.get("price") for s in sizes):
+        notes.append("No prices came back for '%s'." % name)
+    return {"supplier": sup, "style_id": sid, "color": name, "currency": "USD", "price_basis": basis,
+            "sizes": sizes, "notes": notes}
+
+
 # --------------------------------------------------------------------------- tool implementations
 def _supplier(args):
     s = (args.get("supplier") or "").lower()
@@ -771,6 +869,13 @@ TOOLS = [
                     "`source` says where the numbers came from; empty `sizes` means none were found.",
      "inputSchema": {"type": "object", "properties": {"supplier": SUPPLIER_PROP, "style_id": {"type": "string"}},
                      "required": ["supplier", "style_id"]}, "fn": tool_chart},
+    {"name": "get_pricing",
+     "description": "Your wholesale blank cost for each size of one style in one color, in USD. `price` is the "
+                    "lowest of your account price, an active sale price, or the piece price; the other fields "
+                    "show each of those.",
+     "inputSchema": {"type": "object", "properties": {
+         "supplier": SUPPLIER_PROP, "style_id": {"type": "string"}, "color": {"type": "string"}},
+         "required": ["supplier", "style_id", "color"]}, "fn": tool_pricing},
 ]
 for _t in TOOLS:
     _t["annotations"] = {"readOnlyHint": True, "openWorldHint": True}
