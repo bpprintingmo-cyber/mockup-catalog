@@ -37,7 +37,7 @@ except Exception:  # noqa: BLE001 - the catalog keeps working without the portal
     traceback.print_exc()
     portal = None
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 UA = "MockupCatalog/" + VERSION
 
@@ -970,6 +970,118 @@ def _need(args, key):
     return str(v).strip()
 
 
+# --------------------------------------------------------------------------- S&S ordering
+SS_SHIP_METHODS = {"1", "2", "3", "6", "8", "14", "16", "17", "19", "20", "21", "22", "26", "27", "40", "48", "54"}
+
+
+def _ss_style_id(brand, style):
+    q = ("%s %s" % (brand or "", style or "")).strip()
+    rows = cached(("ss-search", q.lower()), 900, lambda: ss_get("/styles/", {"search": q})) if q else []
+    want = norm(style)
+    for r in rows:
+        if norm(r.get("styleName")) == want and (not brand or norm(r.get("brandName")) == norm(brand)):
+            return str(r.get("styleID"))
+    for r in rows:
+        if norm(r.get("styleName")) == want:
+            return str(r.get("styleID"))
+    return None
+
+
+def _ss_skus(style_id):
+    def go():
+        try:
+            return ss_get("/products/", {"styleid": style_id, "fields": "sku,colorName,sizeName"})
+        except UpstreamStatus as e:
+            if e.status != 400:
+                raise
+            return ss_get("/products/", {"styleid": style_id})
+    return cached(("ss-skus", str(style_id)), 900, go)
+
+
+def _size_norm(z):
+    z = norm(z).replace("xxxl", "3xl").replace("xxl", "2xl")
+    return z
+
+
+def tool_ss_order(args):
+    """Place (or test) an S&S order for a purchase order's lines."""
+    lines = args.get("lines") or []
+    if not isinstance(lines, list) or not lines:
+        raise ToolError("No lines to order.")
+    if len(lines) > 200:
+        raise ToolError("Too many lines for one order (200 max).")
+    ship = args.get("ship_to") or {}
+    zip5 = re.sub(r"\D", "", str(ship.get("zip") or ""))[:5]
+    for k in ("address", "city", "state"):
+        if not str(ship.get(k) or "").strip():
+            raise ToolError("The ship-to address needs a %s." % k)
+    if len(zip5) != 5:
+        raise ToolError("The ship-to address needs a 5-digit ZIP code.")
+    method = str(args.get("shipping_method") or "1")
+    if method not in SS_SHIP_METHODS:
+        raise ToolError("Unknown S&S shipping method %s." % method)
+    test = args.get("test", True) is not False
+    out_lines, unresolved, merged = [], [], {}
+    for l in lines:
+        qty = int(l.get("qty") or 0)
+        if qty <= 0:
+            continue
+        sid = str(l.get("style_id") or "").strip() or _ss_style_id(l.get("brand"), l.get("style"))
+        label = " ".join(str(x) for x in (l.get("brand"), l.get("style"), l.get("color"), l.get("size")) if x)
+        if not sid:
+            unresolved.append(label + " (style not found at S&S)")
+            continue
+        rows = _ss_skus(sid)
+        c, z = norm(l.get("color")), _size_norm(l.get("size"))
+        hit = next((r for r in rows if norm(r.get("colorName")) == c and _size_norm(r.get("sizeName")) == z and r.get("sku")), None)
+        if not hit:
+            unresolved.append(label + " (color or size not found)")
+            continue
+        merged[hit["sku"]] = merged.get(hit["sku"], 0) + qty
+    if unresolved:
+        raise ToolError("Nothing was ordered. These lines could not be matched at S&S: " + "; ".join(unresolved[:20]))
+    if not merged:
+        raise ToolError("All lines have a quantity of 0.")
+    out_lines = [{"identifier": k, "qty": v} for k, v in merged.items()]
+    body = {
+        "shippingAddress": {"customer": str(ship.get("customer") or "")[:60], "attn": str(ship.get("attn") or "")[:60],
+                            "address": str(ship["address"]).strip()[:120], "city": str(ship["city"]).strip()[:60],
+                            "state": str(ship["state"]).strip()[:20], "zip": zip5,
+                            "residential": bool(ship.get("residential", False))},
+        "shippingMethod": method,
+        "poNumber": str(args.get("po_number") or "")[:30],
+        "emailConfirmation": str(args.get("email") or "")[:120],
+        "testOrder": test,
+        "autoselectWarehouse": True,
+        "AutoSelectWarehouse_Preference": "fastest" if args.get("fastest") else "fewest",
+        "rejectLineErrors": True,
+        "lines": out_lines,
+    }
+    if not ss_configured():
+        raise ToolError("S&S Activewear is not configured on the connector (SS_ACCOUNT / SS_API_KEY).")
+    token = base64.b64encode(("%s:%s" % (CFG["ss_account"], CFG["ss_key"])).encode()).decode()
+    status, _, raw = http(CFG["ss_base"] + "/orders/", method="POST", data=json.dumps(body).encode(), timeout=60,
+                          headers={"Authorization": "Basic " + token, "Accept": "application/json",
+                                   "Content-Type": "application/json", "User-Agent": UA})
+    try:
+        data = json.loads(raw or b"null")
+    except ValueError:
+        data = None
+    if status in (401, 403):
+        raise UpstreamStatus("S&S rejected the credentials (HTTP %d). Your account may not be enabled for API "
+                             "ordering yet; ask your S&S rep." % status, status)
+    if status != 200:
+        errs = []
+        if isinstance(data, dict):
+            errs = ["%s: %s" % (e.get("field", ""), e.get("message", "")) for e in data.get("errors") or []]
+        raise UpstreamStatus("S&S did not accept the order (HTTP %d)%s" % (status, (": " + "; ".join(errs[:8])) if errs else "."), status)
+    orders = data if isinstance(data, list) else (data.get("orders") or data.get("Orders") or [data]) if isinstance(data, dict) else []
+    keep = ("orderNumber", "warehouseAbbr", "orderStatus", "orderDate", "expectedDeliveryDate", "subtotal", "shipping",
+            "tax", "smallOrderFee", "total", "totalPieces", "shippingMethod", "shippingCarrier")
+    return {"test": test, "orders": [{k: o.get(k) for k in keep} for o in orders if isinstance(o, dict)],
+            "lines_sent": len(out_lines)}
+
+
 def tool_status(args):
     return {"version": VERSION,
             "suppliers": {"ssactivewear": {"configured": ss_configured()}, "sanmar": {"configured": sm_configured()}},
@@ -1084,16 +1196,29 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {
          "supplier": SUPPLIER_PROP, "style_id": {"type": "string"}, "color": {"type": "string"}},
          "required": ["supplier", "style_id"]}, "fn": tool_inventory},
+    {"name": "ss_order",
+     "description": "Send a purchase order's blanks to S&S Activewear. test defaults to true (S&S creates and cancels "
+                    "the order, so prices and stock are checked but nothing ships). Set test false to place it for real.",
+     "inputSchema": {"type": "object", "properties": {
+         "po_number": {"type": "string"},
+         "lines": {"type": "array", "items": {"type": "object", "properties": {
+             "style_id": {"type": "string"}, "brand": {"type": "string"}, "style": {"type": "string"},
+             "color": {"type": "string"}, "size": {"type": "string"}, "qty": {"type": "integer"}}}},
+         "ship_to": {"type": "object"}, "shipping_method": {"type": "string"}, "email": {"type": "string"},
+         "test": {"type": "boolean"}, "fastest": {"type": "boolean"}}, "required": ["lines", "ship_to"]},
+     "fn": tool_ss_order, "write": True},
     {"name": "portal_status", "description": "Whether the customer portal's database, Stripe and email are set up.",
      "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}, "fn": tool_portal_status},
     {"name": "portal_publish",
      "description": "Send or update one order in the customer portal, with its approval sheets (JPEG/PNG, base64). "
-                    "With notify=true the customer gets an email with a link.",
+                    "With notify=true the customer gets an email with a link; notify_kind picks the email (review, ready for pickup, "
+                    "balance reminder, approval nudge).",
      "inputSchema": {"type": "object", "properties": {
          "order": {"type": "object"},
          "sheets": {"type": "array", "items": {"type": "object", "properties": {
              "mime": {"type": "string"}, "b64": {"type": "string"}}}},
-         "notify": {"type": "boolean"}, "message": {"type": "string"}}, "required": ["order"]},
+         "notify": {"type": "boolean"}, "message": {"type": "string"},
+         "notify_kind": {"type": "string", "enum": ["review", "ready", "reminder", "approval"]}}, "required": ["order"]},
      "fn": tool_portal_publish, "write": True},
     {"name": "portal_updates",
      "description": "Approvals, change requests, quantity changes and payments from the customer portal after event id `after`.",
