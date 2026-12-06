@@ -93,3 +93,8 @@ with `portal_updates`.
 | `STRIPE_SECRET_KEY` | `sk_test_…` while testing, `sk_live_…` for real payments |
 | `GMAIL_ADDRESS` / `GMAIL_APP_PASSWORD` | the Gmail account and app password that send sign-in links |
 | `PORTAL_URL` | optional, e.g. `https://portal.bpprintingmo.com`; otherwise the request's host is used |
+
+
+## Shop tools (v0.5.0)
+- `ss_order`: sends a purchase order's blanks to S&S Activewear. Test mode is the default (S&S creates the order and cancels it right away, so stock and prices are checked but nothing ships). Your S&S account must be allowed to order through the API; ask your S&S rep if the test returns a 401/403.
+- `portal_publish` now takes `notify_kind`: `review` (default), `ready` (ready for pickup), `reminder` (balance due) or `approval` (proof still waiting). The email goes out from the Gmail address already set up for the portal.

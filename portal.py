@@ -293,15 +293,36 @@ def tool_publish(args, base_url):
     if args.get("notify"):
         shop = (o.get("shop") or {}).get("name") or "Your print shop"
         what = "quote" if o.get("status") == "quote" else "order"
-        title = "%s #%s is ready to review" % (what.capitalize(), o.get("num"))
-        lines = ["Hi %s," % (((o.get("customer") or {}).get("name") or "").split(" ")[0] or "there"),
-                 "Your %s%s is ready. You can look over the artwork proofs, approve them or ask for changes%s." % (
-                     what, (" for " + o["title"]) if o.get("title") else "",
-                     ", and pay online" if STRIPE_KEY else "")]
+        kind = str(args.get("notify_kind") or "review")
+        hi = "Hi %s," % (((o.get("customer") or {}).get("name") or "").split(" ")[0] or "there")
+        job = (" for " + o["title"]) if o.get("title") else ""
+        k = calc(o, now, [])
+        if kind == "ready":
+            title = "Order #%s is ready for pickup" % o.get("num")
+            lines = [hi, "Good news: your order%s is finished and ready for pickup." % job]
+            if k["bal"] > 0.004:
+                lines.append("The balance due is %s%s." % (money(k["bal"]), ". You can pay online before you come in" if STRIPE_KEY else ""))
+            button = "View your order"
+        elif kind == "reminder":
+            title = "Balance due on order #%s" % o.get("num")
+            lines = [hi, "This is a friendly reminder that order #%s%s has a balance of %s." % (o.get("num"), job, money(k["bal"]))]
+            if STRIPE_KEY:
+                lines.append("You can pay online with the button below.")
+            button = "Pay or view your order"
+        elif kind == "approval":
+            title = "Your proof for #%s is waiting" % o.get("num")
+            lines = [hi, "Just checking in: the artwork proof for your %s%s is still waiting for your approval. "
+                         "We start once it is approved." % (what, job)]
+            button = "Review your proof"
+        else:
+            title = "%s #%s is ready to review" % (what.capitalize(), o.get("num"))
+            lines = [hi, "Your %s%s is ready. You can look over the artwork proofs, approve them or ask for changes%s." % (
+                what, job, ", and pay online" if STRIPE_KEY else "")]
+            button = "View your %s" % what
         if args.get("message"):
             lines.append(str(args["message"])[:1000])
         send_email(email, "%s: %s" % (shop, title), "\n\n".join(lines + [link]),
-                   email_html(shop, title, lines, "View your %s" % what, link))
+                   email_html(shop, title, lines, button, link))
         emailed = True
     return {"published": True, "order_id": oid, "link": link, "emailed": emailed, "customer_email": email}
 
